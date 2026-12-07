@@ -4,6 +4,7 @@ import urllib.parse
 import webbrowser
 import logging
 from typing import Dict, Any, Optional
+from link_utils import iran_mobile_digits
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE, PHONE_LEADS_FILE, DATA_DIR
 
 logger = logging.getLogger("SalesAgent.Sender")
@@ -14,17 +15,9 @@ def normalize_iran_phone(phone_raw: Optional[str]) -> Optional[str]:
     """
     if not phone_raw:
         return None
-    # حذف تمام کاراکترهای غیرعددی به جز +
-    cleaned = re.sub(r"[^\d+]", "", phone_raw.strip())
-    if cleaned.startswith("+98"):
-        cleaned = cleaned[1:]
-    elif cleaned.startswith("0098"):
-        cleaned = cleaned[4:]
-    elif cleaned.startswith("09"):
-        cleaned = "98" + cleaned[1:]
-    elif cleaned.startswith("9") and len(cleaned) == 10:
-        cleaned = "98" + cleaned
-    return cleaned
+    # قبلاً "0098..." به "9..." (بدون کد کشور) تبدیل می‌شد و ارقام فارسی هم پشتیبانی نمی‌شد
+    cleaned = iran_mobile_digits(phone_raw)
+    return cleaned or None
 
 def save_to_phone_leads(contact: Dict[str, Any], prepared_message: str):
     """
@@ -69,16 +62,22 @@ async def send_via_telegram(phone: str, text: str) -> bool:
         session_file = str(DATA_DIR / "abed_telegram.session")
         client = TelegramClient(session_file, int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
         await client.connect()
-        if not await client.is_user_authorized():
-            logger.info("نیاز به تایید اولیه ورود به حساب تلگرام...")
-            return False
+        try:
+            if not await client.is_user_authorized():
+                logger.info("نیاز به تایید اولیه ورود به حساب تلگرام...")
+                return False
 
-        # ارسال پیام به مخاطب
-        normalized = "+" + normalize_iran_phone(phone)
-        await client.send_message(normalized, text)
-        await client.disconnect()
-        logger.info(f"پیام تلگرام با موفقیت به {normalized} ارسال شد.")
-        return True
+            norm = normalize_iran_phone(phone)
+            if not norm:
+                logger.error(f"شماره تلفن معتبر نیست: {phone}")
+                return False
+            # ارسال پیام به مخاطب
+            normalized = "+" + norm
+            await client.send_message(normalized, text)
+            logger.info(f"پیام تلگرام با موفقیت به {normalized} ارسال شد.")
+            return True
+        finally:
+            await client.disconnect()
     except Exception as e:
         logger.error(f"خطا در ارسال پیام تلگرام: {e}")
         return False

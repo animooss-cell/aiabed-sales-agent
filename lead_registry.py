@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Set, Dict, Any, Optional
 
+from link_utils import iran_mobile_digits
+
 logger = logging.getLogger("LeadRegistry")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,11 +24,11 @@ INITIAL_LEADS = []
 def normalize_phone(phone: str) -> str:
     if not phone:
         return ""
-    digits = re.sub(r"[^0-9]", "", str(phone))
+    # Persian digits used to be stripped entirely ("۰۹۱۲..." -> ""), and "0098..."
+    # was never matched, so website leads were silently missing from the whitelist.
+    digits = iran_mobile_digits(phone)
     if digits.startswith("98"):
         digits = "0" + digits[2:]
-    elif not digits.startswith("0") and len(digits) == 10:
-        digits = "0" + digits
     return digits
 
 def normalize_username(username: str) -> str:

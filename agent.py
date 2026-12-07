@@ -33,11 +33,22 @@ def load_processed_ids() -> set:
 
 def save_processed_id(contact_id: Any):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    current_ids = list(load_processed_ids())
+    data = {}
+    if HISTORY_FILE.exists():
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    current_ids = data.get("processed_ids", [])
     if contact_id not in current_ids:
         current_ids.append(contact_id)
+        # Keep the other keys (e.g. "processed_phones" written by cloud_sales_agent.py);
+        # overwriting the whole file made the cloud agent re-greet every old lead.
+        data["processed_ids"] = current_ids
+        data["last_update"] = datetime.now().isoformat()
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"processed_ids": current_ids, "last_update": datetime.now().isoformat()}, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
 class DailySalesAgent:
     def __init__(self):

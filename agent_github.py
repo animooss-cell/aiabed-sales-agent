@@ -13,7 +13,7 @@ from sender import normalize_iran_phone
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s")
 logger = logging.getLogger("GitHubAction.SalesAgent")
 
-DATA_DIR = Path("data")
+DATA_DIR = Path(__file__).resolve().parent / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 HISTORY_FILE = DATA_DIR / "processed_contacts.json"
 PHONE_LEADS_FILE = DATA_DIR / "phone_calls_todo.json"
@@ -34,11 +34,21 @@ def load_processed_ids() -> set:
     return set()
 
 def save_processed_id(contact_id: str):
-    ids = list(load_processed_ids())
+    data = {}
+    if HISTORY_FILE.exists():
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    ids = data.get("processed_ids", [])
     if contact_id not in ids:
         ids.append(contact_id)
+        # preserve "processed_phones" etc. written by the cloud agent
+        data["processed_ids"] = ids
+        data["last_updated"] = datetime.utcnow().isoformat()
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"processed_ids": ids, "last_updated": datetime.utcnow().isoformat()}, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
 def notify_owner_via_telegram(title: str, text: str, buttons: list = None):
     """

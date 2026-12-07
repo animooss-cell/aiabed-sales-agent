@@ -8,6 +8,38 @@ Also provides 1-Click WhatsApp direct link generation.
 import re
 import urllib.parse
 
+# Persian (۰-۹) and Arabic-Indic (٠-٩) digits -> ASCII. Website forms in Iran are
+# very often submitted with Persian digits, which broke every phone normalizer.
+_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+EMAIL_REGEX = re.compile(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+')
+
+
+def to_ascii_digits(text) -> str:
+    return str(text or "").translate(_DIGIT_MAP)
+
+
+def extract_email(text: str):
+    """Returns the first e-mail address in text (without trailing punctuation), or None."""
+    m = EMAIL_REGEX.search(text or "")
+    return m.group(0) if m else None
+
+
+def iran_mobile_digits(phone) -> str:
+    """
+    Normalizes any Iranian mobile format (09.., 9.., +98.., 0098.., Persian digits)
+    to the international digits-only form 989XXXXXXXXX. Returns "" if nothing usable.
+    """
+    digits = re.sub(r"[^0-9]", "", to_ascii_digits(phone))
+    if digits.startswith("0098"):
+        digits = digits[2:]
+    elif digits.startswith("09"):
+        digits = "98" + digits[1:]
+    elif digits.startswith("9") and len(digits) == 10:
+        digits = "98" + digits
+    return digits
+
+
 def sanitize_customer_name(name: str) -> str:
     """
     Cleans customer name by stripping CRM/bot tags such as:
@@ -16,8 +48,12 @@ def sanitize_customer_name(name: str) -> str:
     if not name:
         return "همراه گرامی"
     cleaned = re.sub(r'[\(\[\{].*?[\)\]\}]', '', str(name))
-    cleaned = re.sub(r'\b(سایت|وبسایت|مشتری|کاربر|telegram|website)\b', '', cleaned, flags=re.IGNORECASE)
-    cleaned = cleaned.replace("سایت", "").replace("وبسایت", "").strip()
+    # Longest variants first, so "وب‌سایت" is not left behind as a dangling "وب‌".
+    cleaned = re.sub(
+        r'(?<!\w)(وب[\u200c ]?سایت|سایت|مشتری|کاربر|گرامی|telegram|website)(?!\w)',
+        '', cleaned, flags=re.IGNORECASE,
+    )
+    cleaned = cleaned.replace("\u200c", " ")
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     return cleaned or "همراه گرامی"
 
@@ -83,11 +119,7 @@ def generate_whatsapp_link(phone: str, text: str) -> str:
     Generates a 1-click WhatsApp wa.me direct chat link with pre-filled message text.
     No need to save contact in phonebook.
     """
-    clean_digits = re.sub(r"[^\d]", "", str(phone))
-    if clean_digits.startswith("09"):
-        clean_digits = "98" + clean_digits[1:]
-    elif clean_digits.startswith("98"):
-        pass
+    clean_digits = iran_mobile_digits(phone)
     encoded = urllib.parse.quote(text)
     return f"https://wa.me/{clean_digits}?text={encoded}"
 

@@ -27,7 +27,8 @@ from telethon.tl.types import User
 
 from google_meet_mailer import schedule_and_send_meet_invite
 from lead_registry import LeadRegistry
-from link_utils import ensure_aiabed_links, generate_whatsapp_link
+from link_utils import ensure_aiabed_links, generate_whatsapp_link, extract_email
+from calendar_utils import get_default_meeting_time_str
 
 # Configure Paths
 BASE_DIR = Path(__file__).resolve().parent
@@ -160,7 +161,7 @@ class GeminiBrain:
         if any(w in msg for w in ["انلاین", "آنلاین", "شروع", "همکاری", "چکار کنیم", "جلسه"]):
             return (
                 f"بسیار عالی {name} جان! جلسات آنلاین ما در بستر Google Meet برگزار میشه 💻\n"
-                f"نظرتون چیه یکشنبه ۹ آذر ساعت ۵ عصر باشه؟ براتون مناسبه؟ لطفاً آدرس ایمیلتون رو هم بفرمایید تا لینک دعوت‌نامه رو از aiabed.ir2026@gmail.com براتون ارسال کنم 🌹"
+                f"نظرتون چیه {get_default_meeting_time_str()} باشه؟ براتون مناسبه؟ لطفاً آدرس ایمیلتون رو هم بفرمایید تا لینک دعوت‌نامه رو از aiabed.ir2026@gmail.com براتون ارسال کنم 🌹"
             )
         # If user asks too many questions
         elif history_len > 8:
@@ -198,15 +199,13 @@ class MemoryManager:
 
     def add_message(self, chat_id: str, role: str, text: str, user_info: Optional[Dict[str, Any]] = None, message_id: Optional[int] = None):
         cid = str(chat_id)
-        if cid not in self.memory:
-            self.memory[cid] = {
-                "created_at": datetime.now().isoformat(),
-                "user_info": user_info or {},
-                "history": [],
-                "recent_model_messages": [],
-                "last_processed_msg_id": 0
-            }
-        
+        entry = self.memory.setdefault(cid, {})
+        entry.setdefault("created_at", datetime.now().isoformat())
+        entry.setdefault("user_info", {})
+        entry.setdefault("history", [])
+        entry.setdefault("recent_model_messages", [])
+        entry.setdefault("last_processed_msg_id", 0)
+
         if user_info:
             self.memory[cid]["user_info"].update(user_info)
 
@@ -296,6 +295,7 @@ class IntelligentSalesBot:
         else:
             self.client = TelegramClient(str(SESSION_PATH), TELEGRAM_API_ID, TELEGRAM_API_HASH)
         self.me = None
+        self._in_flight: set = set()
 
     async def start(self):
         logger.info("Connecting to Telegram account of Abed Ahmadian...")
@@ -333,7 +333,18 @@ class IntelligentSalesBot:
 
         if self.memory.is_msg_processed(user_id_str, msg_id):
             return
+        # The live handler, the startup catch-up and the 20s periodic checker can all pick
+        # up the same message while a reply is still being generated -> duplicate replies.
+        key = (sender_id, msg_id)
+        if key in self._in_flight:
+            return
+        self._in_flight.add(key)
+        try:
+            await self._handle_incoming_message(sender_id, message, user_id_str, msg_id)
+        finally:
+            self._in_flight.discard(key)
 
+    async def _handle_incoming_message(self, sender_id: int, message, user_id_str: str, msg_id: int):
         try:
             sender = await self.client.get_entity(sender_id)
             if not isinstance(sender, User) or sender.bot or sender.is_self:
@@ -364,18 +375,25 @@ class IntelligentSalesBot:
         }
 
         # Check if customer sent an email address
-        email_match = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', incoming_text)
+        customer_email = extract_email(incoming_text)
         lead_ctx = "مشاوره سازمانی و خدمات هوش مصنوعی وب‌سایت aiabed.ir"
-        if email_match:
-            customer_email = email_match.group(0)
+        if customer_email:
             user_info["email"] = customer_email
-            logger.info(f"📧 Detected customer email: {customer_email} from {user_name}! Triggering Google Meet invitation...")
-            schedule_and_send_meet_invite(
-                customer_name=user_name,
-                customer_email=customer_email,
-                meeting_time="یکشنبه ۹ آذر ساعت ۱۷:۰۰"
-            )
-            lead_ctx += f" | مخاطب آدرس ایمیل خود ({customer_email}) را ارسال کرد. با خوشحالی تایید کنید که دعوت‌نامه رسمی و لینک جلسه Google Meet از طریق ایمیل aiabed.ir2026@gmail.com برای او ارسال شد و جلسه برای یکشنبه ۹ آذر ساعت ۱۷:۰۰ قطعی شد."
+            # The meeting date used to be hardcoded to a past date ("یکشنبه ۹ آذر ۱۷:۰۰")
+            # and an invite was e-mailed again every time the address appeared in a message.
+            meeting_time = get_default_meeting_time_str()
+            entry = self.memory.memory.get(user_id_str, {})
+            if entry.get("meet_invite_sent_to") != customer_email:
+                logger.info(f"📧 Detected customer email: {customer_email} from {user_name}! Triggering Google Meet invitation...")
+                sent = await asyncio.to_thread(
+                    schedule_and_send_meet_invite,
+                    customer_name=user_name,
+                    customer_email=customer_email,
+                    meeting_time=meeting_time,
+                )
+                if sent:
+                    self.memory.memory.setdefault(user_id_str, {})["meet_invite_sent_to"] = customer_email
+            lead_ctx += f" | مخاطب آدرس ایمیل خود ({customer_email}) را ارسال کرد. با خوشحالی تایید کنید که دعوت‌نامه رسمی و لینک جلسه Google Meet از طریق ایمیل aiabed.ir2026@gmail.com برای او ارسال می‌شود و جلسه برای {meeting_time} تنظیم شد."
 
         self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=msg_id)
 
@@ -386,7 +404,8 @@ class IntelligentSalesBot:
         try:
             async with self.client.action(sender, "typing"):
                 history = self.memory.get_history(user_id_str)
-                reply_text = self.brain.generate_reply(
+                reply_text = await asyncio.to_thread(
+                    self.brain.generate_reply,
                     history=history,
                     customer_name=user_name,
                     lead_context=lead_ctx

@@ -13,7 +13,7 @@ import logging
 import random
 import re
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
@@ -23,7 +23,10 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import User
 
-from link_utils import ensure_aiabed_links, generate_whatsapp_link, sanitize_customer_name
+from link_utils import (
+    ensure_aiabed_links, generate_whatsapp_link, sanitize_customer_name,
+    extract_email, iran_mobile_digits,
+)
 from google_meet_mailer import schedule_and_send_meet_invite
 from lead_registry import LeadRegistry
 from calendar_utils import get_current_jalali_calendar_context, get_default_meeting_time_str
@@ -127,21 +130,34 @@ MODELS_FALLBACK = [
     "gemini-pro-latest"
 ]
 
+# Max number of past messages sent to Gemini (history used to grow without bound).
+MAX_HISTORY_FOR_MODEL = 30
+
+
+def _normalize_fa(text: str) -> str:
+    """Unifies Arabic ي/ك, ZWNJ and whitespace so phrase matching is reliable."""
+    text = (text or "").replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    return re.sub(r"\s+", " ", text)
+
+
 def is_opt_out_or_hostile(text: str) -> bool:
     if not text:
         return False
+    text = _normalize_fa(text)
     hostile_patterns = [
         r'\b(سیکتیر|گوه|عوضی|دیوس|کثافت|حروم|کیر|کص|کون|فحش|پدرسگ|بیشعور|احمق|ابله|لاشی|خفه)\b',
         r'مزاحم نشو',
         r'پیام نده',
         r'نمیخوام پیام',
         r'لغو اشتراک',
-        r'بلاک',
+        # used to be a bare substring, which also matched "بلاکچین" (blockchain) and
+        # silently blacklisted leads asking about blockchain + AI
+        r'(?<!\w)بلاک(م|ت|ش|تون|ت می‌کنم|ت میکنم)?(?!\w)',
         r'دیگه پیام ندید',
         r'دیگه پیام نده',
-        r'علاقه‌ای ندارم',
+        r'علاقه ای ندارم',
         r'دست از سرم بردار',
-        r'علاقه‌ای به ادامه ندارم'
+        r'علاقه ای به ادامه ندارم'
     ]
     for p in hostile_patterns:
         if re.search(p, text, re.IGNORECASE):
@@ -163,10 +179,8 @@ class CloudGeminiBrain:
         # 2. Check if an email was already provided anywhere in the dialogue history
         detected_email = None
         for item in history:
-            txt = item.get("text", "")
-            m = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', txt)
-            if m:
-                detected_email = m.group(0)
+            if item.get("role") == "user":
+                detected_email = extract_email(item.get("text", "")) or detected_email
 
         if detected_email:
             system_prompt += f"\n\n💡 توجه حیاتی: مخاطب قبلاً ایمیل خود ({detected_email}) را ارسال کرده است. به هیچ عنوان دوباره ایمیل درخواست نکنید؛ بلکه تایید کنید که لینک به همین ایمیل ارسال می‌شود/شده است."
@@ -193,7 +207,7 @@ class CloudGeminiBrain:
             system_prompt += "\n\n💎 دستور حیاتی برای این پیام: مخاطب صریحاً درخواست نمونه یا مثال کرده است. بلافاصله و با دست‌ودلبازی ۱ الی ۲ مثال ملموس، جذاب و واقعی از نحوه پیاده‌سازی هوش مصنوعی با ذکر ابزارهای مشخص (مثل Midjourney، Ideogram، ChatGPT و...) بیان کنید. به هیچ وجه ارائه نمونه را مشروط به جلسه نکنید!"
 
         contents = []
-        for item in history:
+        for item in history[-MAX_HISTORY_FOR_MODEL:]:
             role = "user" if item["role"] == "user" else "model"
             contents.append({
                 "role": role,
@@ -268,24 +282,34 @@ class CloudMemoryManager:
         except Exception as e:
             logger.error(f"Error saving cloud memory: {e}")
 
+    def _entry(self, chat_id: str) -> Dict[str, Any]:
+        """
+        Returns the chat record, filling in any missing keys. Entries created by
+        set_opted_out() or by setting "meet_invite_sent" had no "user_info"/"history",
+        so the next add_message() crashed with KeyError (and the state was never saved).
+        """
+        entry = self.memory.setdefault(str(chat_id), {})
+        entry.setdefault("created_at", datetime.now().isoformat())
+        entry.setdefault("user_info", {})
+        entry.setdefault("history", [])
+        entry.setdefault("last_processed_msg_id", 0)
+        return entry
+
+    def set_flag(self, chat_id: str, key: str, value: Any = True):
+        self._entry(chat_id)[key] = value
+        self.save()
+
     def get_history(self, chat_id: str) -> List[Dict[str, str]]:
         return self.memory.get(str(chat_id), {}).get("history", [])
 
     def add_message(self, chat_id: str, role: str, text: str, user_info: Optional[Dict[str, Any]] = None, message_id: Optional[int] = None):
-        cid = str(chat_id)
-        if cid not in self.memory:
-            self.memory[cid] = {
-                "created_at": datetime.now().isoformat(),
-                "user_info": user_info or {},
-                "history": [],
-                "last_processed_msg_id": 0
-            }
+        entry = self._entry(chat_id)
         if user_info:
-            self.memory[cid]["user_info"].update(user_info)
-        if message_id:
-            self.memory[cid]["last_processed_msg_id"] = message_id
+            entry["user_info"].update(user_info)
+        if message_id and message_id > entry.get("last_processed_msg_id", 0):
+            entry["last_processed_msg_id"] = message_id
 
-        self.memory[cid]["history"].append({
+        entry["history"].append({
             "role": role,
             "text": text,
             "timestamp": datetime.now().isoformat()
@@ -301,23 +325,16 @@ class CloudMemoryManager:
         return user_data.get("status") == "opted_out" or user_data.get("blacklisted", False)
 
     def set_opted_out(self, chat_id: str):
-        cid = str(chat_id)
-        if cid not in self.memory:
-            self.memory[cid] = {"created_at": datetime.now().isoformat(), "history": []}
-        self.memory[cid]["status"] = "opted_out"
-        self.memory[cid]["blacklisted"] = True
+        entry = self._entry(chat_id)
+        entry["status"] = "opted_out"
+        entry["blacklisted"] = True
         self.save()
 
 
 def normalize_iran_phone(raw_phone: str) -> str:
-    cleaned = re.sub(r"[^\d+]", "", str(raw_phone))
-    if cleaned.startswith("09"):
-        return "+98" + cleaned[1:]
-    elif cleaned.startswith("98"):
-        return "+" + cleaned
-    elif cleaned.startswith("+98"):
-        return cleaned
-    return cleaned
+    # Handles Persian digits, 0098.. and 9xxxxxxxxx (all previously produced invalid numbers)
+    digits = iran_mobile_digits(raw_phone)
+    return "+" + digits if digits else ""
 
 class CloudSalesRunner:
     def __init__(self):
@@ -328,6 +345,9 @@ class CloudSalesRunner:
         if not session_str:
             raise ValueError("No TELEGRAM_STRING_SESSION provided!")
         self.client = TelegramClient(StringSession(session_str), TELEGRAM_API_ID, TELEGRAM_API_HASH)
+        # Message ids currently being answered — prevents double replies when the live
+        # handler and the catch-up scan see the same message at the same time.
+        self._in_flight: set = set()
 
     def _load_processed_phones(self) -> set:
         fpath = DATA_DIR / "processed_contacts.json"
@@ -335,11 +355,69 @@ class CloudSalesRunner:
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    return set(data.get("processed_phones", []))
+                    stored = data.get("processed_phones", [])
+                    # Entries saved by the old normalizer may be in other formats
+                    # ("۰۹۱۲...", "0098...", "912..."). Keep them and add the current
+                    # normalized form, so already-contacted leads are never greeted again.
+                    phones = set(stored)
+                    phones.update(n for n in (normalize_iran_phone(x) for x in stored) if n)
+                    return phones
             except Exception:
                 pass
         # Preload known processed leads
         return {"+989365293839", "+989365449388"}
+
+    def _read_state(self) -> Dict[str, Any]:
+        fpath = DATA_DIR / "processed_contacts.json"
+        if fpath.exists():
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _write_state_keys(self, **values):
+        fpath = DATA_DIR / "processed_contacts.json"
+        data = self._read_state()
+        data.update(values)
+        try:
+            with open(fpath, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.error(f"Error saving outreach state: {e}")
+
+    def _outreach_since(self) -> Optional[datetime]:
+        """
+        NEW-LEADS-ONLY POLICY: the agent sends a first message only to leads that
+        submitted the website form after this moment. It is set on the first run of
+        this version; leads that already existed then are never messaged first.
+        """
+        raw = self._read_state().get("outreach_since")
+        if raw:
+            try:
+                return datetime.fromisoformat(raw)
+            except ValueError:
+                pass
+        return None
+
+    def _ensure_outreach_since(self) -> datetime:
+        since = self._outreach_since()
+        if since is None:
+            since = datetime.now(timezone.utc)
+            self._write_state_keys(outreach_since=since.isoformat())
+            logger.info(f"🛡️ New-leads-only policy started: only leads submitted after {since.isoformat()} will be messaged first.")
+        return since
+
+    @staticmethod
+    def _parse_created_at(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
 
     def _save_processed_phones(self, phones: set):
         fpath = DATA_DIR / "processed_contacts.json"
@@ -358,19 +436,24 @@ class CloudSalesRunner:
         except Exception as e:
             logger.error(f"Error saving processed phones: {e}")
 
-    async def _reach_out_to_new_lead(self, name: str, norm_phone: str, raw_phone: str, context_text: str = ""):
-        """Unified outreach for any new unread website lead: Telegram if registered, else 1-click WhatsApp to Saved Messages"""
+    async def _reach_out_to_new_lead(self, name: str, norm_phone: str, raw_phone: str, context_text: str = "") -> bool:
+        """
+        Unified outreach for any new unread website lead: Telegram if registered, else 1-click WhatsApp to Saved Messages.
+        Returns True only if the lead was actually contacted / handed over, so a failed attempt is retried next cycle.
+        """
         from telethon.tl.functions.contacts import ImportContactsRequest
         from telethon.tl.types import InputPhoneContact
 
         try:
             clean_lead_name = sanitize_customer_name(name)
+            # Previously the raw form value was used, e.g. "درود مشتری وب‌سایت عزیز"
+            greet_name = f"{clean_lead_name} عزیز" if clean_lead_name != "همراه گرامی" else clean_lead_name
             contact_req = InputPhoneContact(client_id=0, phone=norm_phone, first_name=clean_lead_name, last_name='')
             import_res = await self.client(ImportContactsRequest([contact_req]))
             if import_res.users:
                 target_user = import_res.users[0]
                 greeting = (
-                    f"درود {name} عزیز، وقتتون بخیر 🌹\n"
+                    f"درود {greet_name}، وقتتون بخیر 🌹\n"
                     f"پیامتون رو در وب‌سایت [aiabed.ir](https://aiabed.ir) دریافت کردم.\n"
                     f"من عبدالله احمدیان هستم؛ چون مایل بودید در تلگرام در ارتباط باشیم، خدمتتون پیام دادم 😊\n"
                     f"خوشحال میشم بفرمایید در چه زمینه‌ای (آموزش، استفاده شخصی، یا ارتقای کسب‌وکار با هوش مصنوعی) مدنظرتون هست کار کنیم تا دقیق راهنماییتون کنم 🙏"
@@ -385,10 +468,11 @@ class CloudSalesRunner:
                     await self.client.send_message("me", f"✅ **پاسخ خودکار در تلگرام به لید جدید وب‌سایت ارسال شد:**\n👤 **نام:** {name}\n📞 `{raw_phone}`\n💬 _{greeting}_", parse_mode='md')
                 except Exception:
                     pass
+                return True
             else:
                 logger.info(f"⚠️ Phone {norm_phone} ({name}) is not registered on Telegram. Preparing 1-click WhatsApp dispatch...")
                 wa_greeting = (
-                    f"درود {name} عزیز، وقتتون بخیر 🌹\n"
+                    f"درود {greet_name}، وقتتون بخیر 🌹\n"
                     f"پیامتون رو در وب‌سایت [aiabed.ir](https://aiabed.ir) دریافت کردم.\n"
                     f"من عبدالله احمدیان هستم؛ در خصوص درخواست مشاوره هوش مصنوعی در خدمتتون هستم 😊\n"
                     f"خوشحال میشم بفرمایید قصد دارید در چه زمینه‌ای کار کنید تا دقیق راهنماییتون کنم 🙏"
@@ -406,13 +490,19 @@ class CloudSalesRunner:
                 try:
                     await self.client.send_message("me", alert_msg, parse_mode='md', link_preview=False)
                     logger.info(f"📲 Delivered 1-click WhatsApp link to Saved Messages for {name} ({norm_phone})")
+                    return True
                 except Exception as alert_err:
                     logger.error(f"Error sending WhatsApp alert to Saved Messages: {alert_err}")
+                    return False
         except Exception as e:
             logger.error(f"Error reaching out to {name} ({norm_phone}): {e}")
+            return False
 
     async def poll_supabase_leads(self):
         """Fetch unread contact forms from website database directly via Supabase Auth & REST API"""
+        if not (SUPABASE_URL and SUPABASE_ANON_KEY):
+            logger.warning("SUPABASE_URL / SUPABASE_ANON_KEY not set; skipping Supabase poll.")
+            return
         admin_email = os.environ.get("ADMIN_EMAIL")
         admin_pass = os.environ.get("ADMIN_PASSWORD")
         
@@ -425,7 +515,8 @@ class CloudSalesRunner:
         if admin_email and admin_pass:
             try:
                 auth_url = f"{SUPABASE_URL.rstrip('/')}/auth/v1/token?grant_type=password"
-                auth_res = httpx.post(
+                auth_res = await asyncio.to_thread(
+                    httpx.post,
                     auth_url,
                     headers=headers,
                     json={"email": admin_email, "password": admin_pass},
@@ -448,12 +539,15 @@ class CloudSalesRunner:
         
         try:
             with httpx.Client(timeout=15.0) as client:
-                res = client.get(url, headers=headers, params=params)
-                if res.status_code == 200:
+                res = await asyncio.to_thread(client.get, url, headers=headers, params=params)
+                if res.status_code != 200:
+                    logger.warning(f"Supabase contacts query returned {res.status_code}: {res.text[:150]}")
+                else:
                     contacts = res.json()
                     logger.info(f"Supabase REST contacts check: found {len(contacts)} unread leads.")
                     processed_phones = self._load_processed_phones()
-                    
+                    outreach_since = self._ensure_outreach_since()
+
                     for c in contacts:
                         c_id = c.get("id")
                         c_name = c.get("name") or "مشتری وب‌سایت"
@@ -468,13 +562,27 @@ class CloudSalesRunner:
                         if norm_phone in processed_phones:
                             continue
 
+                        created_at = self._parse_created_at(c.get("created_at"))
+                        if created_at is None or created_at < outreach_since:
+                            # Old lead (or unknown date): keep whitelisted so their own messages
+                            # are answered, but never message them first.
+                            logger.info(f"⏭️ Skipping first message to old lead {c_name} ({norm_phone}, created {c.get('created_at')}).")
+                            processed_phones.add(norm_phone)
+                            self._save_processed_phones(processed_phones)
+                            continue
+
                         logger.info(f"🆕 Brand new unread website lead via Supabase API: {c_name} ({norm_phone})")
-                        await self._reach_out_to_new_lead(c_name, norm_phone, c_phone, c_msg)
-                        
+                        if not await self._reach_out_to_new_lead(c_name, norm_phone, c_phone, c_msg):
+                            # Don't mark as processed: it will be retried on the next cycle
+                            continue
+
                         # Mark read in Supabase DB
                         try:
-                            client.patch(url, headers=headers, params={"id": f"eq.{c_id}"}, json={"read": True})
-                            logger.info(f"Marked lead {c_name} as read in Supabase DB.")
+                            patch_res = client.patch(url, headers=headers, params={"id": f"eq.{c_id}"}, json={"read": True})
+                            if patch_res.status_code in (200, 204):
+                                logger.info(f"Marked lead {c_name} as read in Supabase DB.")
+                            else:
+                                logger.warning(f"Supabase refused to mark lead {c_name} as read: {patch_res.status_code} {patch_res.text[:150]}")
                         except Exception as patch_err:
                             logger.error(f"Error marking lead as read in DB: {patch_err}")
 
@@ -518,6 +626,14 @@ class CloudSalesRunner:
                 await page.wait_for_timeout(3000)
                 cards = await page.query_selector_all("div.rounded-2xl.border.p-5")
                 logger.info(f"Admin panel check: found {len(cards)} unread contact cards at {page.url}")
+
+                # The admin cards have no machine-readable date. On the first successful
+                # read after this policy was enabled, every lead already listed is recorded
+                # as old and is NOT messaged; only leads appearing later are new.
+                logged_in = "/admin/login" not in page.url
+                admin_baseline = logged_in and not self._read_state().get("admin_baseline_done")
+                if admin_baseline:
+                    logger.info("🛡️ Admin panel baseline: existing unread leads are recorded without being messaged.")
                 
                 for card in cards:
                     checkbox = await card.query_selector('label.flex.items-center.gap-2.text-xs.text-slate-500 input[type="checkbox"], input[type="checkbox"]')
@@ -538,8 +654,15 @@ class CloudSalesRunner:
                     if norm_phone in processed_phones:
                         continue
 
+                    if admin_baseline:
+                        processed_phones.add(norm_phone)
+                        self._save_processed_phones(processed_phones)
+                        logger.info(f"⏭️ Skipping first message to old lead {name} ({norm_phone}).")
+                        continue
+
                     logger.info(f"🆕 Brand new unread website lead found via Playwright: {name} ({norm_phone})")
-                    await self._reach_out_to_new_lead(name, norm_phone, raw_phone)
+                    if not await self._reach_out_to_new_lead(name, norm_phone, raw_phone):
+                        continue
 
                     # Mark read on website
                     try:
@@ -553,9 +676,99 @@ class CloudSalesRunner:
                     processed_phones.add(norm_phone)
                     self._save_processed_phones(processed_phones)
 
+                if admin_baseline:
+                    self._write_state_keys(admin_baseline_done=True)
                 await browser.close()
         except Exception as e:
             logger.warning(f"Error checking admin contacts with Playwright: {e}")
+
+    async def _handle_lead_message(self, user: User, msg_id: int, incoming_text: str) -> bool:
+        """
+        Shared handling for one incoming message from a website lead (used by both the
+        cron scan and the live daemon handler, which previously had diverging copies).
+        Returns True if a reply was sent.
+        """
+        raw_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "کاربر گرامی"
+        clean_name = sanitize_customer_name(raw_name)
+        username = f"@{user.username}" if user.username else ""
+        phone = user.phone or ""
+
+        if not self.registry.is_lead(user.id, username=username, phone=phone):
+            return False
+
+        user_id_str = str(user.id)
+        incoming_text = (incoming_text or "").strip()
+        if not incoming_text or self.memory.is_opted_out(user_id_str):
+            return False
+        if self.memory.is_msg_processed(user_id_str, msg_id):
+            return False
+
+        key = (user.id, msg_id)
+        if key in self._in_flight:
+            return False
+        self._in_flight.add(key)
+        try:
+            logger.info(f"🎯 Processing message from lead {clean_name} ({username}): {incoming_text}")
+            user_info = {"name": clean_name, "username": username, "phone": phone}
+
+            # Check for opt-out / hostile language
+            if is_opt_out_or_hostile(incoming_text):
+                logger.warning(f"🚫 Hostile / opt-out message from lead {clean_name}: {incoming_text}. Marking opted_out and closing dialogue.")
+                self.memory.set_opted_out(user_id_str)
+                self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=msg_id)
+                farewell = "با نهایت احترام، ارتباط شما از فهرست پیگیری ما خارج شد و پیامی ارسال نخواهد شد. برای شما آرزوی موفقیت و روزگار خوش دارم 🙏"
+                await self.client.send_message(user, farewell, reply_to=msg_id, link_preview=False, parse_mode='md')
+                self.memory.add_message(user_id_str, "model", farewell)
+                return True
+
+            # Email in this message, or remembered from earlier in the dialogue
+            cust_email = extract_email(incoming_text)
+            if not cust_email:
+                cust_email = self.memory.memory.get(user_id_str, {}).get("user_info", {}).get("email")
+            if not cust_email:
+                for h_msg in reversed(self.memory.get_history(user_id_str)[-5:]):
+                    if h_msg.get("role") == "user":
+                        cust_email = extract_email(h_msg.get("text", ""))
+                        if cust_email:
+                            break
+
+            lead_ctx = "مشاوره و خدمات هوش مصنوعی وب‌سایت aiabed.ir"
+            if cust_email:
+                user_info["email"] = cust_email
+                if not self.memory.memory.get(user_id_str, {}).get("meet_invite_sent"):
+                    logger.info(f"📧 Customer email detected: {cust_email}. Sending Google Meet invite...")
+                    # SMTP is blocking: run it off the event loop
+                    sent = await asyncio.to_thread(
+                        schedule_and_send_meet_invite,
+                        customer_name=clean_name,
+                        customer_email=cust_email,
+                        meeting_time=get_default_meeting_time_str(),
+                    )
+                    # Only remember a *successful* send (it used to be flagged even on failure,
+                    # and the flag itself was never persisted)
+                    if sent:
+                        self.memory.set_flag(user_id_str, "meet_invite_sent", True)
+                    else:
+                        logger.warning(f"Meet invite to {cust_email} was not sent; it is queued in scheduled_meetings.json.")
+                lead_ctx += f" | مخاطب آدرس ایمیل ({cust_email}) را ارسال کرده است. با آرامش و اقتدار تایید کنید که دعوت‌نامه به ایمیل او ارسال می‌شود."
+
+            self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=msg_id)
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+
+            history = self.memory.get_history(user_id_str)
+            # Gemini calls are blocking HTTP with up to 8 fallbacks x 25s: keep the
+            # Telegram event loop responsive by running them in a worker thread.
+            reply_text = await asyncio.to_thread(
+                self.brain.generate_reply, history=history, customer_name=clean_name, lead_context=lead_ctx
+            )
+            reply_text = ensure_aiabed_links(reply_text)
+
+            await self.client.send_message(user, reply_text, reply_to=msg_id, link_preview=False, parse_mode='md')
+            logger.info(f"📤 Reply sent to {clean_name}: {reply_text}")
+            self.memory.add_message(user_id_str, "model", reply_text)
+            return True
+        finally:
+            self._in_flight.discard(key)
 
     async def process_pending_dialogs(self) -> int:
         """Scan user dialogs and respond to any pending unreplied messages from leads"""
@@ -564,179 +777,69 @@ class CloudSalesRunner:
         for d in dialogs:
             if not d.is_user or d.entity.is_self or d.entity.bot:
                 continue
-
-            u = d.entity
-            raw_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or "کاربر گرامی"
-            clean_name = sanitize_customer_name(raw_name)
-            username = f"@{u.username}" if u.username else ""
-            phone = u.phone or ""
-
-            # Check if this contact is a verified website lead
-            if not self.registry.is_lead(u.id, username=username, phone=phone):
-                continue
-
-            user_id_str = str(u.id)
-            if self.memory.is_opted_out(user_id_str):
-                continue
-
             last_msg = d.message
             if not last_msg or last_msg.out or not last_msg.text:
                 continue
-
-            if self.memory.is_msg_processed(user_id_str, last_msg.id):
-                continue
-
-            # We found an unreplied message from a website lead!
-            incoming_text = last_msg.text.strip()
-            logger.info(f"🎯 Cloud processing unreplied message from lead {clean_name} ({username}): {incoming_text}")
-
-            user_info = {"name": clean_name, "username": username, "phone": phone}
-
-            # Check for opt-out / hostile language
-            if is_opt_out_or_hostile(incoming_text):
-                logger.warning(f"🚫 Hostile / opt-out message from lead {clean_name}: {incoming_text}. Marking opted_out and closing dialogue.")
-                self.memory.set_opted_out(user_id_str)
-                self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=last_msg.id)
-                farewell = "با نهایت احترام، ارتباط شما از فهرست پیگیری ما خارج شد و پیامی ارسال نخواهد شد. برای شما آرزوی موفقیت و روزگار خوش دارم 🙏"
-                await self.client.send_message(u, farewell, reply_to=last_msg.id, link_preview=False, parse_mode='md')
-                self.memory.add_message(user_id_str, "model", farewell)
-                processed_count += 1
-                continue
-
-            # Check for email in incoming text OR in recent dialogue memory
-            cust_email = None
-            email_match = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', incoming_text)
-            if email_match:
-                cust_email = email_match.group(0)
-            else:
-                prev_info = self.memory.memory.get(user_id_str, {}).get("user_info", {})
-                if prev_info.get("email"):
-                    cust_email = prev_info.get("email")
-                else:
-                    for h_msg in reversed(self.memory.get_history(user_id_str)[-5:]):
-                        em = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', h_msg.get("text", ""))
-                        if em:
-                            cust_email = em.group(0)
-                            break
-
-            lead_ctx = "مشاوره و خدمات هوش مصنوعی وب‌سایت aiabed.ir"
-            if cust_email:
-                user_info["email"] = cust_email
-                if not self.memory.memory.get(user_id_str, {}).get("meet_invite_sent"):
-                    logger.info(f"📧 Customer email detected: {cust_email}. Sending instant Google Meet invite...")
-                    schedule_and_send_meet_invite(
-                        customer_name=clean_name,
-                        customer_email=cust_email,
-                        meeting_time=get_default_meeting_time_str()
-                    )
-                    self.memory.memory.setdefault(user_id_str, {})["meet_invite_sent"] = True
-                lead_ctx += f" | مخاطب آدرس ایمیل ({cust_email}) را ارسال کرده است. با آرامش و اقتدار تایید کنید که دعوت‌نامه به ایمیل او ارسال شد."
-
-            self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=last_msg.id)
-
-            history = self.memory.get_history(user_id_str)
-            reply_text = self.brain.generate_reply(history=history, customer_name=clean_name, lead_context=lead_ctx)
-            reply_text = ensure_aiabed_links(reply_text)
-
-            # Send via Telegram
-            await self.client.send_message(u, reply_text, reply_to=last_msg.id, link_preview=False, parse_mode='md')
-            logger.info(f"📤 Cloud reply sent to {clean_name}: {reply_text}")
-            self.memory.add_message(user_id_str, "model", reply_text)
-            processed_count += 1
-            await asyncio.sleep(2)
-
+            # One failing chat (flood wait, markdown error, ...) used to abort the whole
+            # cycle; in the GitHub workflow that also skipped re-locking the state vault.
+            try:
+                if await self._handle_lead_message(d.entity, last_msg.id, last_msg.text):
+                    processed_count += 1
+                    await asyncio.sleep(2)
+            except Exception as e:
+                logger.error(f"Error processing dialog with {d.entity.id}: {e}", exc_info=True)
         return processed_count
 
     async def run_cron(self):
         """Single cron cycle: connect, sync leads, reply to pending messages, disconnect"""
         logger.info("☁️ Starting Cloud Sales Agent cycle...")
         await self.client.connect()
-        me = await self.client.get_me()
-        logger.info(f"Cloud authorized as {me.first_name} (@{me.username})")
+        try:
+            await self._ensure_authorized()
+            await self.poll_supabase_leads()
+            await self.poll_website_admin_contacts()
+            count = await self.process_pending_dialogs()
+            logger.info(f"✅ Cloud cycle completed. Processed {count} lead interactions.")
+        finally:
+            await self.client.disconnect()
 
-        await self.poll_supabase_leads()
-        await self.poll_website_admin_contacts()
-        count = await self.process_pending_dialogs()
-        logger.info(f"✅ Cloud cycle completed. Processed {count} lead interactions.")
-        await self.client.disconnect()
+    async def _ensure_authorized(self):
+        # Without this check an expired/invalid session crashed later with
+        # "'NoneType' object has no attribute 'first_name'".
+        if not await self.client.is_user_authorized():
+            raise RuntimeError("TELEGRAM_STRING_SESSION is invalid or expired; generate a new session string.")
+        me = await self.client.get_me()
+        logger.info(f"Telegram authorized as {me.first_name} (@{me.username})")
 
     async def run_daemon(self):
         """24/7 continuous daemon with live event listening"""
         logger.info("☁️ Starting 24/7 Continuous Cloud Sales Agent Daemon...")
         await self.client.connect()
-        me = await self.client.get_me()
-        logger.info(f"24/7 Cloud Daemon LIVE as {me.first_name} (@{me.username})")
+        await self._ensure_authorized()
 
         @self.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
         async def incoming_handler(event):
-            sender = await event.get_sender()
-            if not isinstance(sender, User) or sender.bot or sender.is_self:
-                return
+            try:
+                sender = await event.get_sender()
+                if not isinstance(sender, User) or sender.bot or sender.is_self:
+                    return
+                await self._handle_lead_message(sender, event.message.id, event.message.text or "")
+            except Exception as e:
+                logger.error(f"Error handling live message: {e}", exc_info=True)
 
-            raw_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "کاربر گرامی"
-            clean_name = sanitize_customer_name(raw_name)
-            username = f"@{sender.username}" if sender.username else ""
-            phone = sender.phone or ""
-
-            if not self.registry.is_lead(sender.id, username=username, phone=phone):
-                return
-
-            user_id_str = str(sender.id)
-            if self.memory.is_opted_out(user_id_str):
-                return
-
-            incoming_text = event.message.text or ""
-            if not incoming_text.strip():
-                return
-
-            if self.memory.is_msg_processed(user_id_str, event.message.id):
-                return
-
-            logger.info(f"📩 Live event from lead {clean_name}: {incoming_text}")
-            user_info = {"name": clean_name, "username": username, "phone": phone}
-
-            # Check for opt-out / hostile language
-            if is_opt_out_or_hostile(incoming_text):
-                logger.warning(f"🚫 Hostile / opt-out live event from lead {clean_name}: {incoming_text}. Marking opted_out and closing dialogue.")
-                self.memory.set_opted_out(user_id_str)
-                self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=event.message.id)
-                farewell = "با نهایت احترام، ارتباط شما از فهرست پیگیری ما خارج شد و پیامی ارسال نخواهد شد. برای شما آرزوی موفقیت و روزگار خوش دارم 🙏"
-                await self.client.send_message(sender, farewell, reply_to=event.message.id, link_preview=False, parse_mode='md')
-                self.memory.add_message(user_id_str, "model", farewell)
-                return
-
-            cust_email = None
-            email_match = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', incoming_text)
-            if email_match:
-                cust_email = email_match.group(0)
-            else:
-                prev_info = self.memory.memory.get(user_id_str, {}).get("user_info", {})
-                if prev_info.get("email"):
-                    cust_email = prev_info.get("email")
-
-            lead_ctx = "مشاوره و خدمات هوش مصنوعی وب‌سایت aiabed.ir"
-            if cust_email:
-                user_info["email"] = cust_email
-                if not self.memory.memory.get(user_id_str, {}).get("meet_invite_sent"):
-                    schedule_and_send_meet_invite(customer_name=clean_name, customer_email=cust_email, meeting_time=get_default_meeting_time_str())
-                    self.memory.memory.setdefault(user_id_str, {})["meet_invite_sent"] = True
-                lead_ctx += f" | ایمیل ({cust_email}) ثبت و دعوت‌نامه ارسال شد."
-
-            self.memory.add_message(user_id_str, "user", incoming_text, user_info, message_id=event.message.id)
-            await asyncio.sleep(random.uniform(1.5, 3.0))
-
-            history = self.memory.get_history(user_id_str)
-            reply = self.brain.generate_reply(history=history, customer_name=clean_name, lead_context=lead_ctx)
-            reply = ensure_aiabed_links(reply)
-
-            await self.client.send_message(sender, reply, reply_to=event.message.id, link_preview=False, parse_mode='md')
-            self.memory.add_message(user_id_str, "model", reply)
-            logger.info(f"📤 Sent live reply to {clean_name}: {reply}")
+        # Answer anything that arrived while the daemon was offline (was never done before)
+        try:
+            await self.process_pending_dialogs()
+        except Exception as e:
+            logger.error(f"Startup catch-up failed: {e}")
 
         # Keep running and check Supabase periodically
         while True:
-            await self.poll_supabase_leads()
-            await self.poll_website_admin_contacts()
+            try:
+                await self.poll_supabase_leads()
+                await self.poll_website_admin_contacts()
+            except Exception as e:
+                logger.error(f"Periodic lead polling failed: {e}")
             await asyncio.sleep(120)
 
 if __name__ == "__main__":

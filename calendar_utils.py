@@ -1,6 +1,15 @@
 import datetime
 from typing import Dict, Tuple, List
 
+# Iran has used a fixed UTC+03:30 offset (no DST) since 2022. The agent runs on
+# UTC servers (GitHub Actions / Docker), so datetime.now() gave the wrong "today"
+# and wrong meeting dates between 00:00 and 03:30 Tehran time.
+TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30), "Asia/Tehran")
+
+
+def tehran_now() -> datetime.datetime:
+    return datetime.datetime.now(TEHRAN_TZ)
+
 def gregorian_to_jalali(gy: int, gm: int, gd: int) -> Tuple[int, int, int]:
     """Converts a Gregorian date to Jalali (Solar Hijri) mathematically with 100% precision."""
     g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
@@ -44,7 +53,7 @@ MONTHS_FA = [
 
 def get_optimal_meeting_slots() -> Tuple[str, str]:
     """Calculates optimal meeting slots (1 to 2 days later, between 19:00 and 22:00)."""
-    now = datetime.datetime.now()
+    now = tehran_now()
     d1 = now + datetime.timedelta(days=1)
     d2 = now + datetime.timedelta(days=2)
 
@@ -56,13 +65,13 @@ def get_optimal_meeting_slots() -> Tuple[str, str]:
     return slot1, slot2
 
 def get_default_meeting_time_str() -> str:
-    """Returns the primary recommended meeting slot (2 days later at 20:00)."""
+    """Returns the primary recommended meeting slot (2 days later at 20:30)."""
     _, slot2 = get_optimal_meeting_slots()
     return slot2
 
 def get_current_jalali_calendar_context() -> str:
     """Generates an accurate real-time calendar reference for Gemini to prevent date and weekday hallucinations."""
-    now = datetime.datetime.now()
+    now = tehran_now()
     jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
     today_wname = WEEKDAYS_FA[now.weekday()]
     today_str = f"{today_wname} {jd} {MONTHS_FA[jm]} {jy}"

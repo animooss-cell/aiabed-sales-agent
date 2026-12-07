@@ -62,12 +62,17 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        # The vault is re-locked even if the agent crashes. Previously a failure skipped
+        # "lock", so every reply/greeting of that run was forgotten and re-sent next run.
         run: |
           python crypto_state.py unlock
-          python cloud_sales_agent.py --mode cron
+          status=0
+          python cloud_sales_agent.py --mode cron || status=$?
           python crypto_state.py lock
+          exit $status
 
       - name: Commit & Push Encrypted State Vault
+        if: ${{ !cancelled() }}
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "Abed AI Sales Agent (Cloud)"
