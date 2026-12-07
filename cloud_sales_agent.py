@@ -13,7 +13,7 @@ import logging
 import random
 import re
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
@@ -355,11 +355,69 @@ class CloudSalesRunner:
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    return set(data.get("processed_phones", []))
+                    stored = data.get("processed_phones", [])
+                    # Entries saved by the old normalizer may be in other formats
+                    # ("۰۹۱۲...", "0098...", "912..."). Keep them and add the current
+                    # normalized form, so already-contacted leads are never greeted again.
+                    phones = set(stored)
+                    phones.update(n for n in (normalize_iran_phone(x) for x in stored) if n)
+                    return phones
             except Exception:
                 pass
         # Preload known processed leads
         return {"+989365293839", "+989365449388"}
+
+    def _read_state(self) -> Dict[str, Any]:
+        fpath = DATA_DIR / "processed_contacts.json"
+        if fpath.exists():
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _write_state_keys(self, **values):
+        fpath = DATA_DIR / "processed_contacts.json"
+        data = self._read_state()
+        data.update(values)
+        try:
+            with open(fpath, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.error(f"Error saving outreach state: {e}")
+
+    def _outreach_since(self) -> Optional[datetime]:
+        """
+        NEW-LEADS-ONLY POLICY: the agent sends a first message only to leads that
+        submitted the website form after this moment. It is set on the first run of
+        this version; leads that already existed then are never messaged first.
+        """
+        raw = self._read_state().get("outreach_since")
+        if raw:
+            try:
+                return datetime.fromisoformat(raw)
+            except ValueError:
+                pass
+        return None
+
+    def _ensure_outreach_since(self) -> datetime:
+        since = self._outreach_since()
+        if since is None:
+            since = datetime.now(timezone.utc)
+            self._write_state_keys(outreach_since=since.isoformat())
+            logger.info(f"🛡️ New-leads-only policy started: only leads submitted after {since.isoformat()} will be messaged first.")
+        return since
+
+    @staticmethod
+    def _parse_created_at(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
 
     def _save_processed_phones(self, phones: set):
         fpath = DATA_DIR / "processed_contacts.json"
@@ -488,7 +546,8 @@ class CloudSalesRunner:
                     contacts = res.json()
                     logger.info(f"Supabase REST contacts check: found {len(contacts)} unread leads.")
                     processed_phones = self._load_processed_phones()
-                    
+                    outreach_since = self._ensure_outreach_since()
+
                     for c in contacts:
                         c_id = c.get("id")
                         c_name = c.get("name") or "مشتری وب‌سایت"
@@ -501,6 +560,15 @@ class CloudSalesRunner:
                         self.registry.add_lead(name=c_name, phone=norm_phone)
                         
                         if norm_phone in processed_phones:
+                            continue
+
+                        created_at = self._parse_created_at(c.get("created_at"))
+                        if created_at is None or created_at < outreach_since:
+                            # Old lead (or unknown date): keep whitelisted so their own messages
+                            # are answered, but never message them first.
+                            logger.info(f"⏭️ Skipping first message to old lead {c_name} ({norm_phone}, created {c.get('created_at')}).")
+                            processed_phones.add(norm_phone)
+                            self._save_processed_phones(processed_phones)
                             continue
 
                         logger.info(f"🆕 Brand new unread website lead via Supabase API: {c_name} ({norm_phone})")
@@ -558,6 +626,14 @@ class CloudSalesRunner:
                 await page.wait_for_timeout(3000)
                 cards = await page.query_selector_all("div.rounded-2xl.border.p-5")
                 logger.info(f"Admin panel check: found {len(cards)} unread contact cards at {page.url}")
+
+                # The admin cards have no machine-readable date. On the first successful
+                # read after this policy was enabled, every lead already listed is recorded
+                # as old and is NOT messaged; only leads appearing later are new.
+                logged_in = "/admin/login" not in page.url
+                admin_baseline = logged_in and not self._read_state().get("admin_baseline_done")
+                if admin_baseline:
+                    logger.info("🛡️ Admin panel baseline: existing unread leads are recorded without being messaged.")
                 
                 for card in cards:
                     checkbox = await card.query_selector('label.flex.items-center.gap-2.text-xs.text-slate-500 input[type="checkbox"], input[type="checkbox"]')
@@ -578,6 +654,12 @@ class CloudSalesRunner:
                     if norm_phone in processed_phones:
                         continue
 
+                    if admin_baseline:
+                        processed_phones.add(norm_phone)
+                        self._save_processed_phones(processed_phones)
+                        logger.info(f"⏭️ Skipping first message to old lead {name} ({norm_phone}).")
+                        continue
+
                     logger.info(f"🆕 Brand new unread website lead found via Playwright: {name} ({norm_phone})")
                     if not await self._reach_out_to_new_lead(name, norm_phone, raw_phone):
                         continue
@@ -594,6 +676,8 @@ class CloudSalesRunner:
                     processed_phones.add(norm_phone)
                     self._save_processed_phones(processed_phones)
 
+                if admin_baseline:
+                    self._write_state_keys(admin_baseline_done=True)
                 await browser.close()
         except Exception as e:
             logger.warning(f"Error checking admin contacts with Playwright: {e}")
