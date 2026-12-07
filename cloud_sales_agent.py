@@ -790,6 +790,56 @@ class CloudSalesRunner:
                 logger.error(f"Error processing dialog with {d.entity.id}: {e}", exc_info=True)
         return processed_count
 
+    async def start_conversation_with(self, raw_phone: str, name: str = "") -> bool:
+        """
+        Manual override of the new-leads-only policy for ONE lead chosen by the owner.
+        - If the lead already wrote on Telegram and is waiting, their last message is answered.
+        - If we already replied and are waiting for them, nothing is sent (no double message).
+        - Otherwise a first greeting is sent (Telegram, or a WhatsApp link to Saved Messages).
+        Respects opt-out: a lead who asked not to be contacted is never messaged.
+        """
+        from telethon.tl.functions.contacts import ImportContactsRequest
+        from telethon.tl.types import InputPhoneContact
+
+        norm_phone = normalize_iran_phone(raw_phone)
+        if not norm_phone:
+            logger.error(f"Manual lead: invalid phone number {raw_phone!r}")
+            return False
+        name = (name or "").strip() or self.registry.get_lead_name(0, phone=norm_phone) or "همراه گرامی"
+        self.registry.add_lead(name=name, phone=norm_phone)
+        logger.info(f"👤 Manual lead requested: {name} ({norm_phone})")
+
+        import_res = await self.client(ImportContactsRequest([
+            InputPhoneContact(client_id=0, phone=norm_phone, first_name=sanitize_customer_name(name), last_name="")
+        ]))
+        if import_res.users:
+            user = import_res.users[0]
+            self.registry.add_lead(name=name, user_id=user.id, username=user.username or "")
+            user_id_str = str(user.id)
+            if self.memory.is_opted_out(user_id_str):
+                logger.warning(f"Manual lead {name} has opted out earlier; not messaging.")
+                return False
+
+            last = await self.client.get_messages(user, limit=1)
+            last_msg = last[0] if last else None
+            if last_msg and not last_msg.out and last_msg.text:
+                if self.memory.is_msg_processed(user_id_str, last_msg.id):
+                    logger.info(f"Manual lead {name}: last message already handled.")
+                    return False
+                logger.info(f"Manual lead {name} is waiting for a reply; answering their last message.")
+                return await self._handle_lead_message(user, last_msg.id, last_msg.text)
+            if last_msg and last_msg.out:
+                logger.info(f"Manual lead {name}: the last message in the chat is ours; waiting for them to reply. Nothing sent.")
+                return False
+
+        # No Telegram chat yet (or not on Telegram): send the first greeting / WhatsApp link
+        ok = await self._reach_out_to_new_lead(name, norm_phone, raw_phone)
+        if ok:
+            phones = self._load_processed_phones()
+            phones.add(norm_phone)
+            self._save_processed_phones(phones)
+        return ok
+
     async def run_cron(self):
         """Single cron cycle: connect, sync leads, reply to pending messages, disconnect"""
         logger.info("☁️ Starting Cloud Sales Agent cycle...")
@@ -800,6 +850,14 @@ class CloudSalesRunner:
             await self.poll_website_admin_contacts()
             count = await self.process_pending_dialogs()
             logger.info(f"✅ Cloud cycle completed. Processed {count} lead interactions.")
+
+            # Leads the owner explicitly asked to talk to (workflow input / env LEAD_PHONE,
+            # comma-separated for more than one)
+            for lead_phone in filter(None, (x.strip() for x in os.environ.get("LEAD_PHONE", "").split(","))):
+                try:
+                    await self.start_conversation_with(lead_phone, os.environ.get("LEAD_NAME", ""))
+                except Exception as e:
+                    logger.error(f"Manual lead {lead_phone} failed: {e}", exc_info=True)
         finally:
             await self.client.disconnect()
 

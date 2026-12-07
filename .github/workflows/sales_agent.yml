@@ -5,6 +5,15 @@ on:
     # اجرا به صورت خودکار هر ۱۰ دقیقه، ۲۴ ساعته روی سرورهای ابری گیت‌هاب
     - cron: '*/10 * * * *'
   workflow_dispatch: # امکان اجرای دستی در هر لحظه
+    inputs:
+      lead_phone:
+        description: 'شماره لیدی که ایجنت باید با او گفتگو کند (اختیاری، مثلاً 09121234567)'
+        required: false
+        default: ''
+      lead_name:
+        description: 'نام لید (اختیاری)'
+        required: false
+        default: ''
   push:
     branches:
       - main
@@ -62,6 +71,9 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          # passed through env (not inlined in the script) so input text can't inject shell commands
+          LEAD_PHONE: ${{ github.event.inputs.lead_phone }}
+          LEAD_NAME: ${{ github.event.inputs.lead_name }}
         # The vault is re-locked even if the agent crashes. Previously a failure skipped
         # "lock", so every reply/greeting of that run was forgotten and re-sent next run.
         run: |
