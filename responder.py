@@ -42,7 +42,8 @@ def detect_channel_preference(contact: Dict[str, Any]) -> str:
     # بررسی کلمات کلیدی داخل پیام
     if any(k in message for k in ["تلفن", "تماس تلفنی", "تماس بگیرید", "زنگ بزنید"]):
         return "phone"
-    if any(k in message for k in ["تلگرام", "telegram", "@", "تل"]):
+    # قبلاً "تل" (که در «هتل»، «تلاش» و ... هم هست) و هر "@" (حتی داخل ایمیل) کانال را تلگرام می‌کرد
+    if any(k in message for k in ["تلگرام", "telegram"]) or re.search(r"(?<![\w.])@[a-z][a-z0-9_]{4,}", message):
         return "telegram"
     if any(k in message for k in ["واتساپ", "واتس اپ", "whatsapp", "واتس"]):
         return "whatsapp"

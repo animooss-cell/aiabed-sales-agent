@@ -42,7 +42,7 @@ def main():
                 print(f"\n{idx}. نام: {l.get('name')} | شماره: {l.get('phone')}")
                 print(f"   کسب‌وکار: {l.get('business')}")
                 print(f"   متن پیام مشتری: {l.get('message')}")
-                print(f"   پیشنهاد مطرح‌شدنی در تماس: {l.get('notes_for_call')[:120]}...")
+                print(f"   پیشنهاد مطرح‌شدنی در تماس: {(l.get('notes_for_call') or '')[:120]}...")
         else:
             print("\nهنوز مخاطبی برای تماس تلفنی ثبت نشده است.")
 

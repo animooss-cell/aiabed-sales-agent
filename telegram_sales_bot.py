@@ -64,8 +64,13 @@ def generate_human_reply(user_id: str, user_name: str, incoming_text: str) -> st
     """
     # پاسخ‌های هوشمند برای سناریوهای رایج
     t = incoming_text.lower()
+    # یک پیام مثل «سلام، قیمت دوره چنده؟» قبلاً فقط جواب احوال‌پرسی می‌گرفت؛
+    # احوال‌پرسی فقط وقتی جواب داده می‌شود که موضوع مشخص دیگری در پیام نباشد.
+    is_greeting = any(k in t for k in ["سلام", "درود", "وقت بخیر", "start", "/start"])
+    has_topic = any(k in t for k in ["قیمت", "هزینه", "شهریه", "چنده", "مسئول دفتر", "اداری", "اکسل", "نامه",
+                                     "اینستا", "پیج", "محتوا", "فروش", "یوتیوب", "میکاپ"])
 
-    if any(k in t for k in ["سلام", "درود", "وقت بخیر", "start", "/start"]):
+    if is_greeting and not has_topic:
         return (
             f"سلام {user_name} عزیز، وقتتون بخیر 🎯\n"
             f"من عبدالله احمدیان هستم (مشاور و مدرس هوش مصنوعی). خوشحالم باهم در ارتباطیم.\n\n"
@@ -112,11 +117,17 @@ def send_telegram_message(chat_id: int, text: str):
             client.post(f"{TELEGRAM_API_URL}/sendChatAction", json={"chat_id": chat_id, "action": "typing"})
             time.sleep(2.5)  # تاخیر طبیعی ۲.۵ ثانیه‌ای
             # ارسال پیام اصلی
-            client.post(f"{TELEGRAM_API_URL}/sendMessage", json={
+            res = client.post(f"{TELEGRAM_API_URL}/sendMessage", json={
                 "chat_id": chat_id,
                 "text": text,
                 "parse_mode": "Markdown"
             })
+            if res.status_code != 200:
+                # نام کاربرانی که _ یا * دارد Markdown را خراب می‌کرد و پیام بی‌صدا ارسال نمی‌شد
+                logger.warning(f"ارسال Markdown ناموفق بود ({res.status_code})، ارسال به صورت متن ساده...")
+                res = client.post(f"{TELEGRAM_API_URL}/sendMessage", json={"chat_id": chat_id, "text": text})
+            if res.status_code != 200:
+                logger.error(f"ارسال پیام ناموفق بود: {res.status_code} {res.text[:200]}")
     except Exception as e:
         logger.error(f"خطا در ارسال پیام تلگرام: {e}")
 
@@ -124,6 +135,9 @@ def run_bot_listener():
     """
     شنود پیام‌های دریافتی تلگرام به صورت Long Polling ۲۴ ساعته
     """
+    if not BOT_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN تنظیم نشده است.")
+        return
     logger.info("🤖 ربات تلگرام فروش فعال شد (@aiabedsales_bot). آماده دریافت پیام‌های مخاطبان...")
     offset = 0
 
@@ -140,7 +154,7 @@ def run_bot_listener():
                             continue
 
                         chat_id = msg["chat"]["id"]
-                        first_name = msg["from"].get("first_name", "کاربر")
+                        first_name = (msg.get("from") or {}).get("first_name", "کاربر")
                         user_text = msg["text"]
 
                         logger.info(f"📩 پیام جدید از {first_name} ({chat_id}): {user_text}")

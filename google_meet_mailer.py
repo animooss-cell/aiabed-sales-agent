@@ -4,6 +4,7 @@ Sends professional Google Meet invitation emails from aiabed.ir2026@gmail.com.
 """
 
 import os
+import html
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -24,8 +25,26 @@ except ImportError:
 
 GMAIL_SENDER = os.environ.get("GMAIL_SENDER", "aiabed.ir2026@gmail.com")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
+# NOTE: "abed-ai-session" is not a valid Google Meet code (real ones look like
+# abc-defg-hij). Set MEET_LINK to a real, reusable Meet room link.
+DEFAULT_MEET_LINK = os.environ.get("MEET_LINK", "https://meet.google.com/abed-ai-session")
+
+
+def _save_meetings(meetings):
+    DATA_DIR.mkdir(exist_ok=True)
+    with open(MEETINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(meetings, f, ensure_ascii=False, indent=2)
+
+
+def _one_line(value: str) -> str:
+    """Prevents header injection / broken headers from names containing newlines."""
+    return " ".join(str(value or "").split())
 
 def generate_meet_html(customer_name: str, meeting_time: str, meet_link: str) -> str:
+    # Names come from Telegram profiles (user-controlled): escape before putting them in HTML.
+    customer_name = html.escape(customer_name or "")
+    meeting_time = html.escape(meeting_time or "")
+    meet_link = html.escape(meet_link or "", quote=True)
     return f"""<!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
@@ -130,12 +149,19 @@ def generate_meet_html(customer_name: str, meeting_time: str, meet_link: str) ->
 </html>
 """
 
-def schedule_and_send_meet_invite(customer_name: str, customer_email: str, meeting_time: str = "یکشنبه ۹ آذر ساعت ۱۷:۰۰", meet_link: str = "https://meet.google.com/abed-ai-session") -> bool:
+def schedule_and_send_meet_invite(customer_name: str, customer_email: str, meeting_time: str = "", meet_link: str = "", existing_index: int = None) -> bool:
     """
-    Saves meeting record and sends official invitation email from aiabed.ir2026@gmail.com
+    Saves meeting record and sends official invitation email from aiabed.ir2026@gmail.com.
+    existing_index: retry an already-queued record in place instead of appending a duplicate.
     """
+    if not meeting_time:
+        from calendar_utils import get_default_meeting_time_str
+        meeting_time = get_default_meeting_time_str()
+    meet_link = meet_link or DEFAULT_MEET_LINK
+    customer_name = _one_line(customer_name)
+    customer_email = _one_line(customer_email)
     DATA_DIR.mkdir(exist_ok=True)
-    
+
     # Save to local record
     meetings = []
     if MEETINGS_FILE.exists():
@@ -145,21 +171,25 @@ def schedule_and_send_meet_invite(customer_name: str, customer_email: str, meeti
         except Exception:
             pass
 
-    record = {
-        "customer_name": customer_name,
-        "customer_email": customer_email,
-        "meeting_time": meeting_time,
-        "meet_link": meet_link,
-        "created_at": datetime.now().isoformat(),
-        "sent_status": False
-    }
+    if existing_index is not None and 0 <= existing_index < len(meetings):
+        record = meetings[existing_index]
+        record.update({"meeting_time": meeting_time, "meet_link": meet_link,
+                       "last_attempt_at": datetime.now().isoformat()})
+    else:
+        record = {
+            "customer_name": customer_name,
+            "customer_email": customer_email,
+            "meeting_time": meeting_time,
+            "meet_link": meet_link,
+            "created_at": datetime.now().isoformat(),
+            "sent_status": False
+        }
+        meetings.append(record)
 
     if not GMAIL_APP_PASSWORD:
         logger.warning("GMAIL_APP_PASSWORD not set in environment. Saved meeting to queue without SMTP dispatch.")
         record["note"] = "Waiting for GMAIL_APP_PASSWORD"
-        meetings.append(record)
-        with open(MEETINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(meetings, f, ensure_ascii=False, indent=2)
+        _save_meetings(meetings)
         return False
 
     # Dispatch via Cloud GitHub Actions API if GITHUB_TOKEN is available, else use direct SMTP
@@ -186,9 +216,8 @@ def schedule_and_send_meet_invite(customer_name: str, customer_email: str, meeti
             if res.status_code in [200, 204]:
                 logger.info(f"🚀 INSTANT Google Meet email dispatched via Cloud Relay to {customer_email}!")
                 record["sent_status"] = True
-                meetings.append(record)
-                with open(MEETINGS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(meetings, f, ensure_ascii=False, indent=2)
+                record.pop("error", None)
+                _save_meetings(meetings)
                 return True
             else:
                 logger.warning(f"Cloud dispatch status {res.status_code}: {res.text}")
@@ -205,23 +234,21 @@ def schedule_and_send_meet_invite(customer_name: str, customer_email: str, meeti
         html_content = generate_meet_html(customer_name, meeting_time, meet_link)
         msg.attach(MIMEText(html_content, "html", "utf-8"))
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=5) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
             server.login(GMAIL_SENDER, GMAIL_APP_PASSWORD)
             server.sendmail(GMAIL_SENDER, [customer_email], msg.as_string())
 
         record["sent_status"] = True
-        meetings.append(record)
-        with open(MEETINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(meetings, f, ensure_ascii=False, indent=2)
+        record.pop("error", None)
+        record.pop("note", None)
+        _save_meetings(meetings)
 
         logger.info(f"Successfully sent Google Meet invitation to {customer_email}")
         return True
     except Exception as e:
         logger.error(f"Failed to send email to {customer_email}: {e}")
         record["error"] = str(e)
-        meetings.append(record)
-        with open(MEETINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(meetings, f, ensure_ascii=False, indent=2)
+        _save_meetings(meetings)
         return False
 
 if __name__ == "__main__":
